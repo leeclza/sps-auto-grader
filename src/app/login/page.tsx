@@ -28,9 +28,9 @@ function Check({ delay }: { delay: number }) {
 }
 
 export default async function LoginPage({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
-  const session = await getSession();
-  if (session && isAllowedEmail(session.user?.email)) redirect("/classroom");
-  const { error } = await searchParams;
+  const [session, { error }] = await Promise.all([getSession(), searchParams]);
+  // Saat ada error login, tetap tampilkan pesannya walau sesi lama masih aktif.
+  if (!error && session && isAllowedEmail(session.user?.email)) redirect("/classroom");
 
   return (
     <div className="grid items-center gap-8 pt-3 lg:min-h-[calc(100vh-116px)] lg:grid-cols-[1.1fr_1fr] lg:gap-14 lg:pt-0">
@@ -74,7 +74,11 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
         </p>
         {error && (
           <p className="mb-3.5 animate-shake rounded-field bg-err-bg px-3 py-2.5 text-sm text-err">
-            {error === "AccessDenied" ? "Akun ini tidak diizinkan mengakses aplikasi." : "Login gagal, silakan coba lagi."}
+            {error === "AccessDenied"
+              ? "Akun ini tidak diizinkan mengakses aplikasi."
+              : error === "scopes"
+                ? "Izin Google Classroom/Drive belum diberikan. Masuk lagi dan centang semua kotak izin di layar persetujuan Google."
+                : "Login gagal, silakan coba lagi."}
           </p>
         )}
         <SignInButton />

@@ -56,6 +56,100 @@ function htmlToPage(html: string, url: string): ExtractedPage & { links: string[
   return { url, title, content, links };
 }
 
+// ---------------------------------------------------------------------------
+// Situs SPA (Vite + React, mis. informatika-itera.github.io/dtd): HTML-nya hanya
+// <div id="root"> kosong, isi slide ada di chunk JS sebagai JSX hasil compile.
+// ---------------------------------------------------------------------------
+
+// Properti JSX yang berisi kelas/ikon/gaya, bukan teks materi.
+const JSX_SKIP_PROPS = new Set(["className", "c", "n", "icon", "glyph", "tone", "src", "href", "target", "rel", "id", "key", "type", "variant", "style"]);
+// Properti teks yang sebaiknya mulai di baris baru.
+const JSX_BLOCK_PROPS = new Set(["title", "lede", "notes", "q", "desc", "label", "next", "quote", "cite", "caption"]);
+const JSX_BLOCK_TAGS = /^(h[1-6]|p|li|ul|ol|tr|thead|tbody|table|div|br|blockquote|pre|section|figure|figcaption)$/;
+
+/** Ambil teks dari chunk JSX hasil compile: literal `...` yang berupa isi, bukan nama tag/kelas/ikon. */
+export function jsxChunkText(js: string): string {
+  const out: string[] = [];
+  // Cocokkan literal `...`, atau panggilan komponen jsx(Nama, ...) yang menandai batas blok.
+  const re = /`((?:[^`\\]|\\.)*)`|jsxs?\)\((?=[A-Za-z_$])/g;
+  for (let m; (m = re.exec(js)); ) {
+    if (m[1] === undefined) {
+      out.push("\n");
+      continue;
+    }
+    const before = js.slice(Math.max(0, m.index - 40), m.index);
+    const raw = m[1];
+    if (/jsxs?\)\($/.test(before)) {
+      // Nama tag: jadikan pemisah baris/sel saja.
+      out.push(JSX_BLOCK_TAGS.test(raw) ? "\n" : /^t[dh]$/.test(raw) ? " | " : "");
+      continue;
+    }
+    if (/import\($/.test(before)) continue;
+    const key = before.match(/([A-Za-z_$][\w$]*):$/)?.[1];
+    if (key && JSX_SKIP_PROPS.has(key)) continue;
+    const text = raw.replace(/\$\{[^}]*\}/g, "").replace(/\\n/g, "\n").replace(/\\(.)/g, "$1");
+    if (key && key !== "children") out.push(JSX_BLOCK_PROPS.has(key) ? "\n" : " ");
+    out.push(text);
+  }
+  return out
+    .join("")
+    .replace(/[ \t]+/g, " ")
+    .replace(/ *\n[ |]*/g, "\n")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+}
+
+async function fetchText(url: string, attempts = 3): Promise<string> {
+  try {
+    const res = await fetch(url, { headers: { "User-Agent": "SPS-Auto-Grader/0.1 (materi kuliah)" } });
+    if (!res.ok) throw new Error(`Gagal mengambil ${url} (HTTP ${res.status})`);
+    return await res.text();
+  } catch (e) {
+    if (attempts <= 1) throw e;
+    await new Promise((r) => setTimeout(r, 500));
+    return fetchText(url, attempts - 1);
+  }
+}
+
+// Bundle sebesar ini adalah runtime/vendor (React dsb.), bukan isi materi.
+const MAX_CONTENT_BUNDLE_BYTES = 200_000;
+
+/**
+ * Baca halaman SPA lewat bundle JS-nya. Isi = chunk deck (dari atribut data-deck),
+ * atau teks bundle entry bila halaman bukan deck (mis. halaman indeks berisi daftar pertemuan).
+ * Link = href statis "*.html" di bundle, plus href ber-template `./pertemuan-${n}.html`
+ * yang diisi dari daftar `number:N` (pertemuan tanpa slide, `deck:!1`, dilewati).
+ */
+async function spaPage(html: string, url: string): Promise<{ content: string; links: string[] } | null> {
+  const srcs = [...html.matchAll(/<script[^>]+type="module"[^>]*src="([^"]+)"/g)].map((m) => new URL(m[1], url).toString());
+  if (!srcs.length) return null;
+  const bundles = await Promise.all(srcs.map(async (src) => ({ src, js: await fetchText(src).catch(() => "") })));
+
+  const links = new Set<string>();
+  for (const { js } of bundles) {
+    for (const m of js.matchAll(/href:`([^`$]+\.html)`/g)) links.add(new URL(m[1], url).toString());
+    const numbers = [...js.matchAll(/number:(\d+),[^{}]*?deck:!([01])/g)].filter((m) => m[2] === "0").map((m) => m[1]);
+    for (const m of js.matchAll(/href:`([^`$]*)\$\{[^}]+\}([^`$?]*\.html)`/g)) {
+      for (const n of numbers) links.add(new URL(m[1] + n + m[2], url).toString());
+    }
+  }
+
+  const deck = html.match(/data-deck="(\d+)"/)?.[1];
+  if (deck) {
+    for (const { src, js } of bundles) {
+      const chunk = js.match(new RegExp(`[{,]${deck}:[^{}]{0,120}?import\\(\`([^\`]+\\.js)\`\\)`))?.[1];
+      if (chunk) return { content: jsxChunkText(await fetchText(new URL(chunk, src).toString())), links: [...links] };
+    }
+    return null; // halaman deck tapi chunk-nya tidak ketemu: jangan isi dengan teks runtime
+  }
+  const content = bundles
+    .filter((b) => b.js.length <= MAX_CONTENT_BUNDLE_BYTES)
+    .map((b) => jsxChunkText(b.js))
+    .join("\n")
+    .trim();
+  return { content, links: [...links] };
+}
+
 async function fetchHtml(url: string) {
   const res = await fetch(url, { headers: { "User-Agent": "SPS-Auto-Grader/0.1 (materi kuliah)" } });
   if (!res.ok) throw new Error(`Gagal mengambil ${url} (HTTP ${res.status})`);
@@ -87,6 +181,13 @@ export async function extractFromUrl(startUrl: string, crawl: boolean): Promise<
       continue;
     }
     const page = htmlToPage(fetched.html!, url);
+    if (page.content.length < 200) {
+      const spa = await spaPage(fetched.html!, url).catch(() => null);
+      if (spa && spa.content.length > page.content.length) {
+        page.content = spa.content;
+        page.links.push(...spa.links);
+      }
+    }
     pages.push({ url: page.url, title: page.title, content: page.content });
     if (crawl) {
       for (const link of page.links) {

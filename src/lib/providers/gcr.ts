@@ -15,7 +15,10 @@ async function paginate<T>(fetchPage: (pageToken?: string) => Promise<{ items: T
 
 function toDate(d?: classroom_v1.Schema$Date, t?: classroom_v1.Schema$TimeOfDay) {
   if (!d?.year || !d.month || !d.day) return null;
-  return new Date(Date.UTC(d.year, d.month - 1, d.day, t?.hours ?? 23, t?.minutes ?? 59));
+  // API menghilangkan field bernilai 0 (mis. jam 10:00 → { hours: 3 } UTC tanpa minutes),
+  // jadi bila dueTime ada, field yang hilang berarti 0. Tanpa dueTime: akhir hari.
+  if (!t) return new Date(Date.UTC(d.year, d.month - 1, d.day, 23, 59));
+  return new Date(Date.UTC(d.year, d.month - 1, d.day, t.hours ?? 0, t.minutes ?? 0, t.seconds ?? 0));
 }
 
 /** Google Classroom lewat API resmi (OAuth, read-only) — tanpa scraping. */

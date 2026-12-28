@@ -8,6 +8,7 @@ import { getGoogleAuth } from "./google";
 import { extractFromFile } from "./materials";
 import { parseRubric, type RubricCriterion } from "./rubric";
 import { detectSimilarity, type TextSegment } from "./similarity";
+import { odsSummary, xlsxSummary } from "./spreadsheet";
 
 type Assignment = typeof assignments.$inferSelect;
 type Course = typeof courses.$inferSelect;
@@ -201,8 +202,11 @@ async function driveFileParts(auth: OAuth2Client, fileId: string): Promise<FileR
       segments: [{ file: meta.name, loc: "", text }],
     };
   }
+  // Google Sheets diekspor ke .xlsx (bukan CSV) agar rumus, format, dropdown, filter & grafik ikut terbaca.
   if (meta.mimeType === "application/vnd.google-apps.spreadsheet") {
-    const text = await exportText("text/csv");
+    const text = await download(`${base}/export?mimeType=${encodeURIComponent(XLSX_MIME)}`)
+      .then(xlsxSummary)
+      .catch(() => exportText("text/csv"));
     return { parts: [header, { text }], segments: [{ file: meta.name, loc: "", text }] };
   }
   if (meta.mimeType.startsWith("application/vnd.google-apps")) {
@@ -221,6 +225,8 @@ async function driveFileParts(auth: OAuth2Client, fileId: string): Promise<FileR
     return { parts: [header, await filePart(buf, meta.mimeType)], segments: [] };
   }
   try {
+    const summary = await spreadsheetSummary(buf, meta.name, meta.mimeType);
+    if (summary !== null) return { parts: [header, { text: summary }], segments: [{ file: meta.name, loc: "", text: summary }] };
     if (/\.pptx$/i.test(meta.name)) {
       const slides = (await pptxSlides(buf)).map(decodeXml);
       const text = slides.map((t, i) => `[Slide ${i + 1}]\n${t}`).join("\n\n").slice(0, 100_000);
@@ -233,6 +239,33 @@ async function driveFileParts(auth: OAuth2Client, fileId: string): Promise<FileR
   } catch {
     return { parts: [header, { text: "(Format file tidak didukung untuk dibaca otomatis.)" }], segments: [] };
   }
+}
+
+const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+/** Ringkasan spreadsheet bila file berupa .xlsx/.ods; null bila bukan spreadsheet. */
+async function spreadsheetSummary(buf: Buffer, name: string, mimeType: string): Promise<string | null> {
+  if (mimeType === XLSX_MIME || /\.xlsx$/i.test(name)) return xlsxSummary(buf);
+  if (mimeType === "application/vnd.oasis.opendocument.spreadsheet" || /\.ods$/i.test(name)) return odsSummary(buf);
+  return null;
+}
+
+/**
+ * Baca isi tautan yang dikumpulkan sebagai link:
+ * - Google Sheets "publikasikan ke web" (/spreadsheets/d/e/…/pubhtml) → unduh publik sebagai .xlsx;
+ * - docs.google.com/{document,spreadsheets,presentation}/d/<id> dan drive.google.com/file/d/<id> → lewat Drive API.
+ */
+async function linkParts(auth: OAuth2Client, url: string, title?: string | null): Promise<FileRead | null> {
+  const pub = url.match(/docs\.google\.com\/spreadsheets\/d\/e\/([\w-]+)/);
+  if (pub) {
+    const res = await fetch(`https://docs.google.com/spreadsheets/d/e/${pub[1]}/pub?output=xlsx`);
+    if (!res.ok) return null;
+    const text = await xlsxSummary(Buffer.from(await res.arrayBuffer()));
+    const name = title ?? "Google Sheets (dipublikasikan)";
+    return { parts: [{ text: `\n--- File: ${name} (tautan Google Sheets yang dipublikasikan) ---\n` }, { text }], segments: [{ file: name, loc: "", text }] };
+  }
+  const id = url.match(/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/([\w-]{20,})/)?.[1] ?? url.match(/drive\.google\.com\/(?:file\/d\/|open\?id=)([\w-]{20,})/)?.[1];
+  return id ? driveFileParts(auth, id) : null;
 }
 
 async function submissionParts(auth: OAuth2Client, content: SubmissionContent): Promise<FileRead & { failed: string[] }> {
@@ -254,7 +287,15 @@ async function submissionParts(auth: OAuth2Client, content: SubmissionContent): 
         failed.push(`${a.title ?? a.id}: ${(e as Error).message}`);
       }
     } else {
-      parts.push({ text: `\n--- ${a.kind}: ${a.title ?? ""} ${a.url ?? ""} --- (isi tautan tidak dibuka)` });
+      // Tautan Google Docs/Sheets/Slides/Drive dibaca seperti lampiran Drive; bila gagal
+      // (mis. tidak dibagikan), tetap dicatat sebagai tautan tanpa menggagalkan penilaian.
+      const read = a.kind === "link" && a.url ? await linkParts(auth, a.url, a.title).catch(() => null) : null;
+      if (read) {
+        parts.push(...read.parts);
+        segments.push(...read.segments);
+      } else {
+        parts.push({ text: `\n--- ${a.kind}: ${a.title ?? ""} ${a.url ?? ""} --- (isi tautan tidak dibuka)` });
+      }
     }
   }
   return { parts, segments, failed };

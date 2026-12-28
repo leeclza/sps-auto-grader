@@ -275,7 +275,21 @@ export async function addMaterialFromUrl(formData: FormData) {
   // Satu halaman = satu materi (mis. tiap "pertemuan-N.html"), supaya bisa dipilih per pertemuan.
   for (const [i, page] of pages.entries()) {
     if (page.content.length < 50) continue;
-    if (page.url) await db.delete(materials).where(eq(materials.sourceUrl, page.url));
+    // Materi yang sudah ada diperbarui di tempat (id tetap), supaya tautannya ke tugas
+    // (AssignmentMaterial, cascade on delete) tidak ikut hilang. Isi sama = lewati.
+    const existing = page.url
+      ? await db.query.materials.findFirst({ where: eq(materials.sourceUrl, page.url), with: { pages: true } })
+      : undefined;
+    if (existing) {
+      if (existing.pages.map((p) => p.content).join("\n") === page.content) continue;
+      await db.delete(materialPages).where(eq(materialPages.materialId, existing.id));
+      await db.insert(materialPages).values({ materialId: existing.id, url: page.url, title: page.title, content: page.content, order: i });
+      await db
+        .update(materials)
+        .set({ title: page.title, subject, meeting: existing.meeting ?? guessMeeting(page.url, page.title), status: "pending", error: null })
+        .where(eq(materials.id, existing.id));
+      continue;
+    }
     const [m] = await db
       .insert(materials)
       .values({
