@@ -20,6 +20,11 @@ export const GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/drive.file",
 ];
 
+const SCOPE_ALIASES: Record<string, string> = {
+  "https://www.googleapis.com/auth/classroom.student-submissions.students.readonly":
+    "https://www.googleapis.com/auth/classroom.coursework.students.readonly",
+};
+
 // Hanya email di ALLOWED_EMAILS (dipisah koma) yang boleh login.
 const ALLOWED_EMAILS = (process.env.ALLOWED_EMAILS ?? "christopher.124140097@student.itera.ac.id")
   .split(",")
@@ -64,9 +69,17 @@ export const authOptions: NextAuthOptions = {
     },
   },
   callbacks: {
-    signIn({ user, profile }) {
+    signIn({ user, profile, account }) {
       const verified = (profile as { email_verified?: boolean } | undefined)?.email_verified !== false;
-      return verified && isAllowedEmail(user.email);
+      if (!verified || !isAllowedEmail(user.email)) return false;
+      // Layar izin Google bisa membiarkan kotak centang Classroom/Drive kosong; tanpa izin itu
+      // token hanya berisi email/profil dan semua panggilan Classroom gagal 403. Tolak sejak login.
+      // Google kadang melaporkan scope dengan nama lamanya, mis. coursework.students.readonly
+      // dikembalikan sebagai student-submissions.students.readonly.
+      const granted = new Set((account?.scope ?? "").split(" ").map((s) => SCOPE_ALIASES[s] ?? s));
+      const missing = GOOGLE_SCOPES.filter((s) => s.startsWith("https://") && !granted.has(s));
+      if (account?.provider === "google" && missing.length > 0) return "/login?error=scopes";
+      return true;
     },
     // Sesi disimpan di cookie JWT terenkripsi: cek login tidak perlu query ke database.
     // Database hanya dipakai saat login (simpan user + token Google).
